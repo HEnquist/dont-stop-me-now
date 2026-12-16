@@ -26,6 +26,19 @@ jobs:
       - name: Run cargo test in release
         run: cargo test --release --all-features
 
+  msrv:
+    name: Test on the minimum Rust version
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@v5
+
+      - name: Install toolchain
+        uses: dtolnay/rust-toolchain@1.88
+
+      - name: Run cargo test
+        run: cargo test --all-features
+
   lints:
     name: Lints
     runs-on: ubuntu-latest

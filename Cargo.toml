@@ -2,6 +2,7 @@
 name = "dont-stop-me-now"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.88"
 authors = ["HEnquist <henrik.enquist@gmail.com>"]
 description = "A logger for the log crate that never allocates or blocks on the thread that logs"
 license = "MIT"
@@ -9,6 +10,9 @@ repository = "https://github.com/HEnquist/dont-stop-me-now"
 keywords = ["log", "logging", "real-time", "audio", "lock-free"]
 categories = ["development-tools::debugging"]
 readme = "README.md"
+
+[package.metadata.docs.rs]
+all-features = true
 
 [features]
 # Marks the log calls whose arguments allocate while formatting. Needs `CheckingAllocator` as
