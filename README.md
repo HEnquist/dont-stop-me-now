@@ -1,0 +1,209 @@
+# Don't stop me now
+
+*...'cause I'm having a good time.*
+
+A logger for the [`log`](https://crates.io/crates/log) crate that never allocates or blocks on the thread that logs.
+It is made for audio callbacks and other real-time threads, where a log call must not call the allocator, take a lock, or wait for the console or the disk.
+
+## How it never stops
+
+A log call does four things on the thread that logs:
+
+- It checks the level, which in the `log` crate is an atomic load.
+- It takes a timestamp with `SystemTime::now()`, which on Windows, Linux and macOS usually reads a clock in user space without a syscall.
+- It takes a free buffer from a pool and formats the message into it.
+  The buffers are allocated once at start, 400 bytes each by default.
+  A longer message is cut off at a character boundary and marked `[cut off]`.
+- It pushes the buffer, with the timestamp, the level and the location of the call, into a bounded lock-free queue.
+
+Moving a buffer between the pool and the queue passes ownership of an existing allocation, so it neither allocates nor frees anything.
+
+A writer thread looks at the queue every 20 ms by default.
+It hands each buffer back to the pool once its line is written.
+It builds each line around the finished message, with the timestamp turned into text, the level and the module path, and writes it to stderr or a file.
+All the work that may allocate or wait happens there: the time zone lookup, the layout of the line, the file I/O and the rotation.
+
+Only the message itself is formatted on the thread that logs.
+Its arguments borrow the caller's values, which are gone once the log call returns, so it can't be formatted later.
+Everything else in the line is kept as raw values until the writer gets to it.
+
+When the queue is full, the pool is empty, and the line is dropped and counted.
+The writer then logs how many lines were dropped.
+Dropping is the price of never stopping.
+The alternatives are to wait for room, which blocks, or to grow the queue, which allocates.
+Make the queue large enough for the bursts the application produces, with `Builder::queue_len`.
+
+## If `Display` allocates, you are not having a good time
+
+The message is formatted on the thread that logs.
+Whatever the `Display` or `Debug` implementation of an argument does, it does on that thread, and no logger can stop it.
+__If an argument allocates or takes a lock while formatting, the log call allocates or blocks, and the guarantee is gone.__
+
+- Integers, floats, `bool`, `char`, `&str` and `String` format without allocating, and so does a type whose `Display` only writes those.
+- `format!`, `to_string()` and `String` concatenation in the arguments allocate before the logger is even called.
+- Many error types allocate in `Display`.
+  An `io::Error` from the operating system looks up its message text into a new `String`, for example.
+- A type that takes a lock in `Display`, such as one that reads a `Mutex`, blocks.
+
+On a thread that must not allocate, log the plain values, such as an error code, and turn them into text somewhere else.
+
+## Finding the log calls that stop you
+
+There is no need to read the `Display` implementations of every argument.
+The `check-alloc` feature finds the offending log calls while the program runs.
+It adds `CheckingAllocator`, a global allocator that passes every call on to the system allocator.
+The logger arms it while it formats a message, and a line whose formatting allocated or freed memory ends in `[allocated while formatting]`.
+
+Enable the feature:
+
+```toml
+[dependencies]
+dont-stop-me-now = { version = "0.1", features = ["check-alloc"] }
+```
+
+Install the allocator in debug builds, in `main.rs`:
+
+```rust ignore
+#[cfg(debug_assertions)]
+#[global_allocator]
+static ALLOCATOR: dont_stop_me_now::CheckingAllocator =
+    dont_stop_me_now::CheckingAllocator::system();
+```
+
+Then:
+
+1. Turn on `location` in the `Format`, so that each line names the source file and line of its log call.
+2. Run the program at `trace` level, and make it go through the paths that matter, including the error paths.
+3. Search the log for `[allocated while formatting]`.
+
+In a test, `allocating_log_calls()` returns the number of such calls so far, so a test can check that it stays 0.
+
+Without the allocator installed, the feature finds nothing and costs a few thread-local reads and writes per log call.
+Without the feature, it costs nothing.
+
+The check has limits:
+
+- It only sees the log calls that actually run.
+  A warning that only fires on a rare error is checked only when that error happens.
+- It only sees the formatting of the message.
+  An argument like `x.to_string()` or `format!(...)` is evaluated by the caller before the logger runs, so its allocation isn't seen.
+- It doesn't see locks.
+
+For the parts of a real-time thread outside the log calls, use the [`assert_no_alloc`](https://crates.io/crates/assert_no_alloc) crate.
+It aborts or warns on any allocation inside a block of code, such as a whole audio callback, which also catches the `to_string()` case.
+Both can be used together, since `CheckingAllocator::new` takes the allocator to pass the calls on to:
+
+```rust ignore
+#[cfg(debug_assertions)]
+#[global_allocator]
+static ALLOCATOR: dont_stop_me_now::CheckingAllocator<assert_no_alloc::AllocDisabler> =
+    dont_stop_me_now::CheckingAllocator::new(assert_no_alloc::AllocDisabler);
+```
+
+The log calls themselves never allocate or free, so a log call inside an `assert_no_alloc` block is fine as long as its arguments are.
+
+## Usage, or how to make a supersonic man outta you
+
+```rust no_run
+use dont_stop_me_now::{Builder, FileOptions, Format, TimeFormat};
+
+let log = Builder::new(log::LevelFilter::Info)
+    .file(
+        FileOptions::new("logs/app.log")
+            .rotate_size(16 << 20)
+            .rotate_daily(true)
+            .keep(7),
+    )
+    .format(Format {
+        time: TimeFormat::Local,
+        level: true,
+        module_path: false,
+        location: false,
+    })
+    .start()
+    .unwrap();
+
+log::info!("started");
+log.set_level(log::LevelFilter::Debug);
+log.flush();
+// Dropping the handle writes out what is queued and stops the writer thread.
+drop(log);
+```
+
+`Builder::start` installs the logger in the `log` crate, so it can be called once per process.
+It returns a `Handle`, and the logger runs until the handle is dropped.
+Log calls after that are dropped.
+
+`Handle::flush` waits until every line logged before the call is written.
+It blocks, so call it from a thread that may wait, for example before the process exits.
+
+Three settings size the queue and its timing:
+
+| Setting | Default | Effect |
+|---------|---------|--------|
+| `Builder::queue_len` | 1024 | Lines the queue holds before new ones are dropped. |
+| `Builder::message_capacity` | 400 bytes | The longest message a line carries before it is cut off. |
+| `Builder::poll_interval` | 20 ms | How often the writer looks at the queue, and so how late a line can reach the output. |
+
+The queue takes about `queue_len × (message_capacity + 100)` bytes, so about 500 kB with the defaults.
+
+## Output
+
+The output is stderr by default, or a file with `Builder::file`.
+A file is appended to, unless `FileOptions::append(false)` starts it over.
+A missing folder is created.
+
+A file can be rotated by size, by local day, or both:
+
+- `rotate_size(bytes)` rotates before a line would take the file past that size.
+- `rotate_daily(true)` rotates at the first line of a new local day.
+- `keep(n)` keeps the `n` newest rotated files and deletes older ones.
+  Without it, all are kept.
+
+A rotation renames the file to `<stem>_<local time>.<extension>` in the same folder, for example `app_2026-12-16_14-03-27.log`, and starts a new file under the original name.
+
+## Format
+
+`Builder::format` takes a `Format`, which picks the parts of a line.
+They always appear in this order:
+
+| Part | Field | Example |
+|------|-------|---------|
+| Time | `time` | `2026-12-16 14:03:27.123456` |
+| Level | `level` | `WARN ` |
+| Module path | `module_path` | `[app::device]` |
+| Source location | `location` | `<src/device.rs:42>` |
+| Message | always | `ran dry` |
+
+The time is one of these `TimeFormat` values:
+
+| Value | Example |
+|-------|---------|
+| `None` | no time |
+| `Local` | `2026-12-16 14:03:27.123456` |
+| `Utc` | `2026-12-16T13:03:27.123456Z` |
+| `SinceStart` | `   12.345`, seconds since the logger started |
+
+The default is local time, level and module path.
+
+For a format that `Format` can't express, `Builder::format_fn` takes a function that writes the line.
+It runs on the writer thread, so it may allocate.
+`LocalTime` and `UtcTime` print a timestamp the same way the built-in format does.
+
+## Limitations
+
+- The pop from the pool and the push to the queue are lock-free, not wait-free.
+  When several threads log at the same moment, one may retry its compare-and-swap, but none waits for another.
+- Lines are written in the order they entered the queue.
+  Lines from different threads can therefore be slightly out of order by their timestamps.
+- A line reaches the output up to one poll interval after the log call.
+
+## Proof that there's no stopping it
+
+`tests/no_alloc.rs` installs a counting global allocator and logs from a thread with it armed.
+It logs ordinary lines, a line too long for the buffer, and a flood that fills the queue, and checks that the thread neither allocated nor freed anything.
+`tests/check_alloc.rs` checks that `check-alloc` marks a log call whose argument allocates in `Display`, and only that one.
+
+## Licence
+
+MIT, see the `LICENSE` file.
