@@ -5,6 +5,13 @@
 A logger for the [`log`](https://crates.io/crates/log) crate that never allocates or blocks on the thread that logs.
 It is made for audio callbacks and other real-time threads, where a log call must not call the allocator, take a lock, or wait for the console or the disk.
 
+## Deliberately simple
+
+This logger does not do everything a fancier one does.
+There are no per-call filters beyond the level, no structured fields, no JSON, no multiple sinks at once, no runtime integration.
+That is the point: every feature that would need an allocation or a lock on the logging thread is left out, so the guarantee holds.
+Pick it for the non-allocating, non-blocking behavior, not for the feature list.
+
 ## How it never stops
 
 A log call does four things on the thread that logs:
@@ -33,23 +40,24 @@ Dropping is the price of never stopping.
 The alternatives are to wait for room, which blocks, or to grow the queue, which allocates.
 Make the queue large enough for the bursts the application produces, with `Builder::queue_len`.
 
-## If `Display` allocates, you are not having a good time
+## If `Display` or `Debug` allocates, you are not having a good time
 
-The message is formatted on the thread that logs.
+The message is formatted on the thread that logs, with `Display` for `{}` and `Debug` for `{:?}`.
+That is the only possible way: the arguments are borrowed values, gone once the log call returns, and sending them to the writer thread would mean boxing them as `Send` trait objects, which allocates.
 Whatever the `Display` or `Debug` implementation of an argument does, it does on that thread, and no logger can stop it.
 __If an argument allocates or takes a lock while formatting, the log call allocates or blocks, and the guarantee is gone.__
 
-- Integers, floats, `bool`, `char`, `&str` and `String` format without allocating, and so does a type whose `Display` only writes those.
+- Integers, floats, `bool`, `char`, `&str` and `String` format without allocating, in both `Display` and `Debug`, and so does a type whose implementations only write those.
 - `format!`, `to_string()` and `String` concatenation in the arguments allocate before the logger is even called.
-- Many error types allocate in `Display`.
+- Many error types allocate in `Display` or `Debug`.
   An `io::Error` from the operating system looks up its message text into a new `String`, for example.
-- A type that takes a lock in `Display`, such as one that reads a `Mutex`, blocks.
+- A type that takes a lock in `Display` or `Debug`, such as one that reads a `Mutex`, blocks.
 
 On a thread that must not allocate, log the plain values, such as an error code, and turn them into text somewhere else.
 
 ## Finding the log calls that stop you
 
-There is no need to read the `Display` implementations of every argument.
+There is no need to read the `Display` or `Debug` implementations of every argument.
 The `check-alloc` feature finds the offending log calls while the program runs.
 It adds `CheckingAllocator`, a global allocator that passes every call on to the system allocator.
 The logger arms it while it formats a message, and a line whose formatting allocated or freed memory ends in `[allocated while formatting]`.
