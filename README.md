@@ -143,6 +143,9 @@ log.flush();
 drop(log);
 ```
 
+`examples/audio_thread.rs` logs from a simulated audio callback, with a module filter, a level change at runtime, a full queue, and a log call that `check-alloc` marks.
+Run it with `cargo run --example audio_thread`, and add `--features check-alloc` to see the mark.
+
 `Builder::start` installs the logger in the `log` crate, so it can be called once per process.
 It returns a `Handle`, and the logger runs until the handle is dropped.
 Log calls after that are dropped.
