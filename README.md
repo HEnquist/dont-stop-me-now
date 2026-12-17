@@ -233,6 +233,7 @@ The time is one of these `TimeFormat` values:
 | `SinceStart` | `   12.345`, seconds since the logger started |
 
 The default is local time, level and module path.
+A line without a source file, such as the writer's own warning about dropped lines, has no location part.
 
 For a format that `Format` can't express, `Builder::format_fn` takes a function that writes the line.
 It runs on the writer thread, so it may allocate.

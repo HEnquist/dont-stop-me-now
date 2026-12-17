@@ -31,7 +31,8 @@ pub struct Format {
     pub time: TimeFormat,
     pub level: bool,
     pub module_path: bool,
-    /// The source file and line of the log call.
+    /// The source file and line of the log call. Left out for a line without a file, such as
+    /// the writer's own warning about dropped lines.
     pub location: bool,
 }
 
@@ -65,12 +66,11 @@ impl Format {
             write!(w, "[{}] ", line.module_path.unwrap_or("?"))?;
         }
         if self.location {
-            write!(
-                w,
-                "<{}:{}> ",
-                line.file.unwrap_or("?"),
-                line.line.unwrap_or(0)
-            )?;
+            match (line.file, line.line) {
+                (Some(file), Some(nbr)) => write!(w, "<{file}:{nbr}> ")?,
+                (Some(file), None) => write!(w, "<{file}> ")?,
+                (None, _) => {}
+            }
         }
         w.write_all(line.message.as_bytes())
     }
@@ -171,5 +171,27 @@ mod tests {
         };
         let now = SystemTime::now();
         assert_eq!(render(format, &line(now), now), "ran dry");
+    }
+
+    #[test]
+    fn missing_location_parts() {
+        let format = Format {
+            time: TimeFormat::None,
+            level: false,
+            module_path: false,
+            location: true,
+        };
+        let now = SystemTime::now();
+        let no_line = Line {
+            line: None,
+            ..line(now)
+        };
+        assert_eq!(render(format, &no_line, now), "<src/device.rs> ran dry");
+        let no_file = Line {
+            file: None,
+            line: None,
+            ..line(now)
+        };
+        assert_eq!(render(format, &no_file, now), "ran dry");
     }
 }
