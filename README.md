@@ -149,6 +149,11 @@ Log calls after that are dropped.
 
 `Handle::flush` waits until every line logged before the call is written.
 It blocks, so call it from a thread that may wait, for example before the process exits.
+`log::logger().flush()` does the same, for code that doesn't hold the handle.
+The `log` macros never call it.
+
+`std::process::exit` doesn't run destructors, so the handle isn't dropped and the lines still in the queue are lost.
+Flush before calling it.
 
 Three settings size the queue and its timing:
 

@@ -45,6 +45,9 @@ Key invariants in `lib.rs`:
   kept at the most verbose of all levels, or the `log` macros skip calls before the filter runs.
   Filtering happens in `enabled()`, before a buffer is taken, so rejected calls cost no buffer
   and no formatting.
+- `Handle::flush` and `Log::flush` both go through `Shared::flush`, which waits on the
+  `flush_state` condvar. The writer's `StopGuard` sets `stopped` when the thread ends, also by a
+  panic, so a flush never waits for a writer that is gone.
 - `SlotWriter` truncates at a character boundary and returns `Err(fmt::Error)` to stop formatting.
 
 ## Build and test

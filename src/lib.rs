@@ -11,8 +11,8 @@ pub use check::{CheckingAllocator, allocating_log_calls};
 use std::fmt;
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
-use std::thread::JoinHandle;
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::thread::{JoinHandle, Thread};
 use std::time::{Duration, SystemTime};
 
 use crossbeam_queue::ArrayQueue;
@@ -202,8 +202,9 @@ impl Builder {
             queue: ArrayQueue::new(self.queue_len),
             dropped: AtomicU64::new(0),
             running: AtomicBool::new(true),
+            writer: OnceLock::new(),
             flush_requested: AtomicU64::new(0),
-            flush_done: Mutex::new(0),
+            flush_state: Mutex::new(FlushState::default()),
             flushed: Condvar::new(),
         });
         log::set_boxed_logger(Box::new(Logger {
@@ -222,6 +223,7 @@ impl Builder {
         let thread = std::thread::Builder::new()
             .name("dont-stop-me-now".into())
             .spawn(move || writer.run(poll_interval))?;
+        let _ = shared.writer.set(thread.thread().clone());
         Ok(Handle {
             shared,
             thread: Some(thread),
@@ -247,23 +249,9 @@ impl Handle {
 
     /// Waits until every line logged before this call is written and flushed.
     /// Blocks, so call it from a thread that may wait.
+    /// `log::logger().flush()` does the same, for code that doesn't hold the handle.
     pub fn flush(&self) {
-        let Some(thread) = &self.thread else { return };
-        let target = self.shared.flush_requested.fetch_add(1, Ordering::AcqRel) + 1;
-        thread.thread().unpark();
-        let mut done = self
-            .shared
-            .flush_done
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        while *done < target && !thread.is_finished() {
-            done = self
-                .shared
-                .flushed
-                .wait_timeout(done, Duration::from_millis(100))
-                .unwrap_or_else(|e| e.into_inner())
-                .0;
-        }
+        self.shared.flush();
     }
 }
 
@@ -337,9 +325,50 @@ struct Shared {
     queue: ArrayQueue<Slot>,
     dropped: AtomicU64,
     running: AtomicBool,
+    /// The writer thread, to wake it for a flush. Set right after it is spawned.
+    writer: OnceLock<Thread>,
     flush_requested: AtomicU64,
-    flush_done: Mutex<u64>,
+    flush_state: Mutex<FlushState>,
     flushed: Condvar,
+}
+
+impl Shared {
+    /// Waits until every line logged before the call is written and flushed, or until the
+    /// writer has stopped.
+    fn flush(&self) {
+        let Some(writer) = self.writer.get() else {
+            return;
+        };
+        // The writer can't wait for itself, for example from a format function.
+        if writer.id() == std::thread::current().id() {
+            return;
+        }
+        let target = self.flush_requested.fetch_add(1, Ordering::AcqRel) + 1;
+        writer.unpark();
+        let mut state = self.flush_state.lock().unwrap_or_else(|e| e.into_inner());
+        while state.done < target && !state.stopped {
+            state = self.flushed.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+#[derive(Default)]
+struct FlushState {
+    /// The last flush request the writer has completed.
+    done: u64,
+    /// Set when the writer thread ends, so that a flush doesn't wait for it forever.
+    stopped: bool,
+}
+
+/// Marks the writer as stopped when it ends, also by a panic.
+struct StopGuard(Arc<Shared>);
+
+impl Drop for StopGuard {
+    fn drop(&mut self) {
+        let mut state = self.0.flush_state.lock().unwrap_or_else(|e| e.into_inner());
+        state.stopped = true;
+        self.0.flushed.notify_all();
+    }
 }
 
 /// A log line on its way through the queue.
@@ -454,7 +483,10 @@ impl log::Log for Logger {
         }
     }
 
-    fn flush(&self) {}
+    /// Waits like [`Handle::flush`]. The `log` macros never call this, only code that asks to.
+    fn flush(&self) {
+        self.shared.flush();
+    }
 }
 
 enum Sink {
@@ -489,6 +521,7 @@ struct Writer {
 
 impl Writer {
     fn run(mut self, poll_interval: Duration) {
+        let _stop_guard = StopGuard(Arc::clone(&self.shared));
         loop {
             // Read before emptying the queue, so that every line logged before a stop or a
             // flush request is written before it is acknowledged.
@@ -519,16 +552,16 @@ impl Writer {
             if wrote {
                 report(self.sink.flush());
             }
-            let mut done = self
+            let mut state = self
                 .shared
-                .flush_done
+                .flush_state
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            if *done < flush_target {
-                *done = flush_target;
+            if state.done < flush_target {
+                state.done = flush_target;
                 self.shared.flushed.notify_all();
             }
-            drop(done);
+            drop(state);
             if stopping {
                 return;
             }

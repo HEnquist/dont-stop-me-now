@@ -2,7 +2,8 @@
 //! freed memory:
 //! ordinary lines, a line too long for a slot, lines for filtered modules, and a flood that
 //! fills the queue.
-//! Then checks that the lines and the report of the dropped ones reached the file.
+//! Then flushes through `log::logger()` and checks that the lines and the report of the dropped
+//! ones reached the file.
 //!
 //! This is its own test binary, since it installs the global allocator and the logger.
 
@@ -94,9 +95,13 @@ fn logging_never_allocates() {
     .join()
     .unwrap();
 
-    handle.flush();
-    drop(handle);
+    // Through the `log` crate, as code without the handle would. Everything must be in the
+    // file before the handle is dropped.
+    log::logger().flush();
     let text = fs::read_to_string(&path).unwrap();
+    drop(handle);
+    // The writer has stopped, so this must return rather than wait for it.
+    log::logger().flush();
     fs::remove_dir_all(&dir).unwrap();
 
     assert_eq!(allocations, 0, "the logging thread allocated or freed");
