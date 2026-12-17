@@ -5,21 +5,25 @@
 A logger for the [`log`](https://crates.io/crates/log) crate that never allocates or blocks on the thread that logs.
 It is made for audio callbacks and other real-time threads, where a log call must not call the allocator, take a lock, or wait for the console or the disk.
 
-## Deliberately simple
+## Scope
 
-This logger does not do everything a fancier one does.
-There are no per-call filters beyond the level, no structured fields, no JSON, no multiple sinks at once, no runtime integration.
-That is the point: every feature that would need an allocation or a lock on the logging thread is left out, so the guarantee holds.
-Pick it for the non-allocating, non-blocking behavior, not for the feature list.
+*I'm a racing car...*
+
+Like a racing car, this logger only has what it must have.
+There is no filtering beyond the level, no structured key-value fields, and only one output at a time.
+A line format of one's own, such as JSON, is possible with `Builder::format_fn`.
+Everything on the logging thread has to fit the rule of never allocating or blocking, and a small crate keeps that easy to check.
+Pick it for the non-allocating, non-blocking behaviour, not for the feature list.
 
 ## How it never stops
 
-A log call does four things on the thread that logs:
+A log call does five things on the thread that logs:
 
 - It checks the level, which in the `log` crate is an atomic load.
-- It takes a timestamp with `SystemTime::now()`, which on Windows, Linux and macOS usually reads a clock in user space without a syscall.
-- It takes a free buffer from a pool and formats the message into it.
+- It takes a free buffer from a pool.
   The buffers are allocated once at start, 400 bytes each by default.
+- It takes a timestamp with `SystemTime::now()`, which on Windows, Linux and macOS usually reads a clock in user space without a syscall.
+- It formats the message into the buffer.
   A longer message is cut off at a character boundary and marked `[cut off]`.
 - It pushes the buffer, with the timestamp, the level and the location of the call, into a bounded lock-free queue.
 
@@ -43,7 +47,8 @@ Make the queue large enough for the bursts the application produces, with `Build
 ## If `Display` or `Debug` allocates, you are not having a good time
 
 The message is formatted on the thread that logs, with `Display` for `{}` and `Debug` for `{:?}`.
-That is the only possible way: the arguments are borrowed values, gone once the log call returns, and sending them to the writer thread would mean boxing them as `Send` trait objects, which allocates.
+There is no way around this.
+The arguments are borrowed from the caller and gone once the log call returns, so formatting them later would mean first copying each one into an owned value on the heap, which allocates, and which most types don't support anyway.
 Whatever the `Display` or `Debug` implementation of an argument does, it does on that thread, and no logger can stop it.
 __If an argument allocates or takes a lock while formatting, the log call allocates or blocks, and the guarantee is gone.__
 

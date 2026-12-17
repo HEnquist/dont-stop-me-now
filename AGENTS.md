@@ -1,4 +1,4 @@
-# AGENTS.md — dont-stop-me-now
+# AGENTS.md for dont-stop-me-now
 
 A logger for the [`log`](https://crates.io/crates/log) crate that never allocates or blocks on
 the thread that logs. Made for audio callbacks and other real-time threads.
@@ -7,8 +7,8 @@ the thread that logs. Made for audio callbacks and other real-time threads.
 
 **A log call must not allocate, take a lock, or wait.** Everything else is secondary. If a
 change would break that on the logging thread, it does not belong in this crate. The crate is
-deliberately simple for this reason — do not add features that need allocation or locking on the
-logging path.
+deliberately simple for this reason, so do not add features that need allocation or locking on
+the logging path.
 
 ## Architecture
 
@@ -16,25 +16,25 @@ logging path.
 logging thread                          writer thread ("dont-stop-me-now")
 ─────────────                           ───────────────────────────────────
 level check (atomic)                    park_timeout(poll_interval)
-SystemTime::now()                       pop queue → format line → write sink
-pop buffer from pool (lock-free)        push buffer back to pool
+pop buffer from pool (lock-free)        pop queue → format line → write sink
+SystemTime::now()                       push buffer back to pool
 fmt::write into fixed buffer            report dropped-line count
 push slot to queue (lock-free)          handle flush requests
                                         rotation, timezone, file I/O
 ```
 
-- `src/lib.rs` — `Builder`, `Handle`, `Logger` (the `log::Log` impl, runs on logging threads),
+- `src/lib.rs`: `Builder`, `Handle`, `Logger` (the `log::Log` impl, runs on logging threads),
   `Writer` (runs on the writer thread), `Shared` (the `ArrayQueue` pool + queue), `SlotWriter`
   (fixed-buffer `fmt::Write` that cuts off at a char boundary).
-- `src/file.rs` — `FileOptions`, `RotatingFile`. Writer-thread only; may allocate freely.
-- `src/format.rs` — `Format`, `TimeFormat`, `LocalTime`, `UtcTime`. Writer-thread only.
-- `src/check.rs` — `check-alloc` feature: `CheckingAllocator`, a `GlobalAlloc` wrapper that flags
+- `src/file.rs`: `FileOptions`, `RotatingFile`. Writer-thread only, may allocate freely.
+- `src/format.rs`: `Format`, `TimeFormat`, `LocalTime`, `UtcTime`. Writer-thread only.
+- `src/check.rs`: `check-alloc` feature. `CheckingAllocator`, a `GlobalAlloc` wrapper that flags
   allocations made while a message is being formatted.
 
 Key invariants in `lib.rs`:
 
 - All buffers are allocated once in `Builder::start` and moved between pool and queue by
-  ownership — never allocated or freed on the logging path.
+  ownership. They are never allocated or freed on the logging path.
 - The queue is sized to hold every buffer, so a push never fails; if the pool is empty the line
   is dropped and counted (`dropped` counter, reported by the writer as a WARN line).
 - Only the message is formatted on the logging thread, because the arguments borrow the caller's
@@ -59,7 +59,7 @@ cargo publish --dry-run
 Tests live in `tests/no_alloc.rs` (installs a counting global allocator, proves the logging thread
 never allocates) and `tests/check_alloc.rs` (feature-gated, proves `check-alloc` marks allocating
 `Display` impls). Both are separate binaries because they install a global allocator and the
-logger — each can only run once per process.
+logger, and each can only be done once per process.
 
 ## Conventions
 
@@ -68,6 +68,7 @@ logger — each can only run once per process.
 - Public items have doc comments; doc build denies warnings.
 - Error handling: writer-side I/O errors go to `eprintln!` via `report()`; `Builder::start`
   returns `Error` (`Io` / `AlreadySet`).
-- No `unwrap()` on the logging path; mutex poisoning is recovered with
-  `unwrap_or_else(|e| e.into_inner())`.
+- No `unwrap()` on the logging path.
+- The logging path has no mutex. The `Mutex` in `Handle::flush` and the writer recovers from
+  poisoning with `unwrap_or_else(|e| e.into_inner())`.
 - The crate name in prose and thread name is `dont-stop-me-now`.
