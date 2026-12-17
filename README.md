@@ -10,7 +10,7 @@ It is made for audio callbacks and other real-time threads, where a log call mus
 *I'm a racing car...*
 
 Like a racing car, this logger only has what it must have.
-There is no filtering beyond the level, no structured key-value fields, and only one output at a time.
+There are no colours, no structured key-value fields, no mini-language for the layout of a line, and only one output at a time.
 A line format of one's own, such as JSON, is possible with `Builder::format_fn`.
 Everything on the logging thread has to fit the rule of never allocating or blocking, and a small crate keeps that easy to check.
 Pick it for the non-allocating, non-blocking behaviour, not for the feature list.
@@ -19,7 +19,7 @@ Pick it for the non-allocating, non-blocking behaviour, not for the feature list
 
 A log call does five things on the thread that logs:
 
-- It checks the level, which in the `log` crate is an atomic load.
+- It checks the level, which is an atomic load, plus a few string comparisons when there are [module filters](#filtering).
 - It takes a free buffer from a pool.
   The buffers are allocated once at start, 400 bytes each by default.
 - It takes a timestamp with `SystemTime::now()`, which on Windows, Linux and macOS usually reads a clock in user space without a syscall.
@@ -159,6 +159,33 @@ Three settings size the queue and its timing:
 | `Builder::poll_interval` | 20 ms | How often the writer looks at the queue, and so how late a line can reach the output. |
 
 The queue takes about `queue_len × (message_capacity + 100)` bytes, so about 500 kB with the defaults.
+
+## Filtering
+
+`Builder::new` takes the level for all log calls.
+`Builder::module_level` gives a module, and the modules below it, a level of its own:
+
+```rust no_run
+use log::LevelFilter;
+
+let log = dont_stop_me_now::Builder::new(LevelFilter::Debug)
+    .module_level("tungstenite", LevelFilter::Warn)
+    .module_level("app::device", LevelFilter::Trace)
+    .start()
+    .unwrap();
+```
+
+A module filter matches the *target* of a log call, which is its module path unless the call gives another with `target:`.
+`tungstenite` matches `tungstenite` and `tungstenite::protocol`, but not `tungstenite_extra`.
+When several filters match, the longest one wins.
+
+The filters are fixed once the logger has started.
+`Handle::set_level` changes the level for everything outside them.
+
+The `log` crate skips a log call above `log::max_level()` before the logger sees it, and the logger sets that to the most verbose of all its levels.
+A call that gets past that check but not past its module filter costs a few string comparisons on the thread that logs.
+It is rejected before it takes a buffer or formats anything.
+Without module filters, the check is a single atomic load.
 
 ## Output
 

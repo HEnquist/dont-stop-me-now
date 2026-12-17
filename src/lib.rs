@@ -10,7 +10,7 @@ pub use check::{CheckingAllocator, allocating_log_calls};
 
 use std::fmt;
 use std::io::{self, Write};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime};
@@ -104,6 +104,7 @@ enum Output {
 /// Sets up the logger. [`Builder::start`] installs it as the logger of the `log` crate.
 pub struct Builder {
     level: LevelFilter,
+    modules: Vec<(String, LevelFilter)>,
     output: Output,
     format: LineFormat,
     queue_len: usize,
@@ -116,12 +117,26 @@ impl Builder {
     pub fn new(level: LevelFilter) -> Self {
         Builder {
             level,
+            modules: Vec::new(),
             output: Output::Stderr,
             format: LineFormat::Parts(Format::default()),
             queue_len: DEFAULT_QUEUE_LEN,
             message_capacity: DEFAULT_MESSAGE_CAPACITY,
             poll_interval: DEFAULT_POLL_INTERVAL,
         }
+    }
+
+    /// A level of its own for a module and the modules below it, in place of the level given
+    /// to [`Builder::new`].
+    ///
+    /// It applies to the log calls whose target is `module`, or starts with `module` followed
+    /// by `::`. The target is the module path of the log call, unless the call gives another.
+    /// When several modules match, the longest one wins.
+    /// Giving the same module again replaces its level.
+    pub fn module_level(mut self, module: &str, level: LevelFilter) -> Self {
+        self.modules.retain(|(m, _)| m != module);
+        self.modules.push((module.to_owned(), level));
+        self
     }
 
     /// Log to stderr, the default.
@@ -182,6 +197,7 @@ impl Builder {
             let _ = free.push(vec![0; self.message_capacity].into_boxed_slice());
         }
         let shared = Arc::new(Shared {
+            filter: Filter::new(self.level, self.modules),
             free,
             queue: ArrayQueue::new(self.queue_len),
             dropped: AtomicU64::new(0),
@@ -194,7 +210,7 @@ impl Builder {
             shared: Arc::clone(&shared),
         }))
         .map_err(|_| Error::AlreadySet)?;
-        log::set_max_level(self.level);
+        log::set_max_level(shared.filter.max_level(self.level));
         let writer = Writer {
             shared: Arc::clone(&shared),
             sink,
@@ -221,9 +237,12 @@ pub struct Handle {
 }
 
 impl Handle {
-    /// Changes the level.
+    /// Changes the level given to [`Builder::new`].
+    /// The modules given to [`Builder::module_level`] keep their own.
     pub fn set_level(&self, level: LevelFilter) {
-        log::set_max_level(level);
+        let filter = &self.shared.filter;
+        filter.level.store(level as usize, Ordering::Relaxed);
+        log::set_max_level(filter.max_level(level));
     }
 
     /// Waits until every line logged before this call is written and flushed.
@@ -258,7 +277,61 @@ impl Drop for Handle {
     }
 }
 
+/// Decides which log calls get through. Read on the threads that log, so it only does atomic
+/// loads and string comparisons.
+struct Filter {
+    /// The level outside the module filters, as `LevelFilter as usize`.
+    level: AtomicUsize,
+    /// The module filters, longest first. Fixed at start.
+    modules: Box<[(Box<str>, LevelFilter)]>,
+}
+
+impl Filter {
+    fn new(level: LevelFilter, modules: Vec<(String, LevelFilter)>) -> Self {
+        let mut modules: Vec<(Box<str>, LevelFilter)> = modules
+            .into_iter()
+            .map(|(module, level)| (module.into_boxed_str(), level))
+            .collect();
+        // Longest first, so that the first match is the most specific one.
+        modules.sort_by_key(|(module, _)| std::cmp::Reverse(module.len()));
+        Filter {
+            level: AtomicUsize::new(level as usize),
+            modules: modules.into_boxed_slice(),
+        }
+    }
+
+    fn level_for(&self, target: &str) -> LevelFilter {
+        for (module, level) in &self.modules {
+            if in_module(target, module) {
+                return *level;
+            }
+        }
+        match self.level.load(Ordering::Relaxed) {
+            0 => LevelFilter::Off,
+            1 => LevelFilter::Error,
+            2 => LevelFilter::Warn,
+            3 => LevelFilter::Info,
+            4 => LevelFilter::Debug,
+            _ => LevelFilter::Trace,
+        }
+    }
+
+    /// The most verbose level of all, for `log::set_max_level`.
+    /// The `log` crate skips a call above it before the logger sees it.
+    fn max_level(&self, level: LevelFilter) -> LevelFilter {
+        self.modules.iter().map(|(_, l)| *l).fold(level, Ord::max)
+    }
+}
+
+/// Whether `target` is `module` or a module below it.
+fn in_module(target: &str, module: &str) -> bool {
+    target
+        .strip_prefix(module)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with("::"))
+}
+
 struct Shared {
+    filter: Filter,
     /// The message buffers not in use, all allocated at start.
     free: ArrayQueue<Box<[u8]>>,
     queue: ArrayQueue<Slot>,
@@ -332,7 +405,7 @@ struct Logger {
 
 impl log::Log for Logger {
     fn enabled(&self, metadata: &log::Metadata) -> bool {
-        metadata.level() <= log::max_level()
+        metadata.level() <= self.shared.filter.level_for(metadata.target())
     }
 
     fn log(&self, record: &log::Record) {
@@ -548,5 +621,41 @@ mod tests {
         let (text, truncated) = format_into(format_args!("{exact}"));
         assert_eq!(text, exact);
         assert!(!truncated);
+    }
+
+    #[test]
+    fn module_boundaries() {
+        assert!(in_module("tungstenite", "tungstenite"));
+        assert!(in_module("tungstenite::protocol", "tungstenite"));
+        assert!(!in_module("tungstenite_extra", "tungstenite"));
+        assert!(!in_module("tung", "tungstenite"));
+        assert!(!in_module("app::tungstenite", "tungstenite"));
+    }
+
+    #[test]
+    fn longest_module_wins() {
+        // Given shortest first, to check that the order doesn't matter.
+        let filter = Filter::new(
+            LevelFilter::Info,
+            vec![
+                ("app".into(), LevelFilter::Warn),
+                ("app::device".into(), LevelFilter::Trace),
+            ],
+        );
+        assert_eq!(filter.level_for("other"), LevelFilter::Info);
+        assert_eq!(filter.level_for("app"), LevelFilter::Warn);
+        assert_eq!(filter.level_for("app::config"), LevelFilter::Warn);
+        assert_eq!(filter.level_for("app::device"), LevelFilter::Trace);
+        assert_eq!(filter.level_for("app::device::wasapi"), LevelFilter::Trace);
+        assert_eq!(filter.max_level(LevelFilter::Info), LevelFilter::Trace);
+    }
+
+    #[test]
+    fn level_round_trips_through_the_atomic() {
+        let filter = Filter::new(LevelFilter::Off, Vec::new());
+        for level in LevelFilter::iter() {
+            filter.level.store(level as usize, Ordering::Relaxed);
+            assert_eq!(filter.level_for("any"), level);
+        }
     }
 }

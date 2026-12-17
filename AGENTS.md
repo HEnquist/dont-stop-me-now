@@ -15,7 +15,7 @@ the logging path.
 ```
 logging thread                          writer thread ("dont-stop-me-now")
 ─────────────                           ───────────────────────────────────
-level check (atomic)                    park_timeout(poll_interval)
+level check (atomic + module filters)   park_timeout(poll_interval)
 pop buffer from pool (lock-free)        pop queue → format line → write sink
 SystemTime::now()                       push buffer back to pool
 fmt::write into fixed buffer            report dropped-line count
@@ -24,8 +24,9 @@ push slot to queue (lock-free)          handle flush requests
 ```
 
 - `src/lib.rs`: `Builder`, `Handle`, `Logger` (the `log::Log` impl, runs on logging threads),
-  `Writer` (runs on the writer thread), `Shared` (the `ArrayQueue` pool + queue), `SlotWriter`
-  (fixed-buffer `fmt::Write` that cuts off at a char boundary).
+  `Writer` (runs on the writer thread), `Shared` (the `ArrayQueue` pool + queue), `Filter`
+  (default level + module filters), `SlotWriter` (fixed-buffer `fmt::Write` that cuts off at a
+  char boundary).
 - `src/file.rs`: `FileOptions`, `RotatingFile`. Writer-thread only, may allocate freely.
 - `src/format.rs`: `Format`, `TimeFormat`, `LocalTime`, `UtcTime`. Writer-thread only.
 - `src/check.rs`: `check-alloc` feature. `CheckingAllocator`, a `GlobalAlloc` wrapper that flags
@@ -39,6 +40,11 @@ Key invariants in `lib.rs`:
   is dropped and counted (`dropped` counter, reported by the writer as a WARN line).
 - Only the message is formatted on the logging thread, because the arguments borrow the caller's
   values. Everything else (time text, layout, I/O) happens on the writer thread.
+- Module filters are fixed in `Builder::start` and only read afterwards, so filtering needs no
+  lock. Only the default level can change at runtime, through an atomic. `log::max_level()` is
+  kept at the most verbose of all levels, or the `log` macros skip calls before the filter runs.
+  Filtering happens in `enabled()`, before a buffer is taken, so rejected calls cost no buffer
+  and no formatting.
 - `SlotWriter` truncates at a character boundary and returns `Err(fmt::Error)` to stop formatting.
 
 ## Build and test

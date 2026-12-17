@@ -1,6 +1,7 @@
 //! Logs from a thread with a counting allocator armed and checks that it never allocated or
 //! freed memory:
-//! ordinary lines, a line too long for a slot, and a flood that fills the queue.
+//! ordinary lines, a line too long for a slot, lines for filtered modules, and a flood that
+//! fills the queue.
 //! Then checks that the lines and the report of the dropped ones reached the file.
 //!
 //! This is its own test binary, since it installs the global allocator and the logger.
@@ -60,6 +61,8 @@ fn logging_never_allocates() {
     let _ = fs::remove_dir_all(&dir);
     let path = dir.join("test.log");
     let handle = Builder::new(log::LevelFilter::Trace)
+        .module_level("noisy", log::LevelFilter::Warn)
+        .module_level("noisy::loud", log::LevelFilter::Off)
         .file(FileOptions::new(&path))
         .queue_len(QUEUE_LEN)
         // Slow enough that the flood fills the queue.
@@ -77,6 +80,10 @@ fn logging_never_allocates() {
         ALLOCATIONS.with(|a| a.set(0));
         log::warn!("{name}: ran dry, {} frames, {:.3} ms", 480u32, 10.0f64);
         log::info!("{}", long.as_str());
+        log::info!(target: "noisy::sub", "filtered by noisy");
+        log::warn!(target: "noisy::sub", "kept by noisy");
+        log::error!(target: "noisy::loud", "filtered by noisy::loud");
+        log::info!(target: "noisyneighbour", "outside noisy");
         std::thread::sleep(Duration::from_millis(200));
         for i in 0..FLOOD {
             log::debug!("flood {i}");
@@ -98,6 +105,9 @@ fn logging_never_allocates() {
         "{text}"
     );
     assert!(text.contains("ää [cut off]"), "{text}");
+    assert!(!text.contains("filtered by"), "{text}");
+    assert!(text.contains("kept by noisy"), "{text}");
+    assert!(text.contains("outside noisy"), "{text}");
     assert!(text.contains("flood 0"), "{text}");
     assert!(
         text.contains("log lines were dropped because the queue was full"),
