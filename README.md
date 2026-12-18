@@ -21,16 +21,20 @@ A log call does five things on the thread that logs:
 
 - It checks the level, which is an atomic load, plus a few string comparisons when there are [module filters](#filtering).
 - It takes a free buffer from a pool.
-  The buffers are allocated once at start, 400 bytes each by default.
+  The buffers are allocated once at start, 256 bytes each by default.
 - It takes a timestamp with `SystemTime::now()`, which on Windows, Linux and macOS usually reads a clock in user space without a syscall.
 - It formats the message into the buffer.
-  A longer message is cut off at a character boundary and marked `[cut off]`.
-- It pushes the buffer, with the timestamp, the level and the location of the call, into a bounded lock-free queue.
+  A message that doesn't fit continues in more buffers from the pool, linked into a chain.
+- It pushes the buffer, or the chain, with the timestamp, the level and the location of the call, into a bounded lock-free queue.
 
-Moving a buffer between the pool and the queue passes ownership of an existing allocation, so it neither allocates nor frees anything.
+Moving a buffer between the pool and the queue, or linking it into a chain, passes ownership of an existing allocation, so it neither allocates nor frees anything.
+
+A message is cut off at a character boundary and marked `[cut off]` when it reaches the maximum message length, 4 kB by default.
+The limit keeps one long message, such as a large `{:?}`, from taking every buffer and leaving none for the next log call.
+A message is also cut off when the pool runs out of buffers partway through it.
 
 A writer thread looks at the queue every 20 ms by default.
-It hands each buffer back to the pool once its line is written.
+It copies each message out of its buffers and hands them back to the pool.
 It builds each line around the finished message, with the timestamp turned into text, the level and the module path, and writes it to stderr or a file.
 All the work that may allocate or wait happens there: the time zone lookup, the layout of the line, the file I/O and the rotation.
 
@@ -42,7 +46,7 @@ When the queue is full, the pool is empty, and the line is dropped and counted.
 The writer then logs how many lines were dropped.
 Dropping is the price of never stopping.
 The alternatives are to wait for room, which blocks, or to grow the queue, which allocates.
-Make the queue large enough for the bursts the application produces, with `Builder::queue_len`.
+Make the pool large enough for the bursts the application produces, with `Builder::buffer_count`.
 
 ## If `Display` or `Debug` allocates, you are not having a good time
 
@@ -158,15 +162,17 @@ The `log` macros never call it.
 `std::process::exit` doesn't run destructors, so the handle isn't dropped and the lines still in the queue are lost.
 Flush before calling it.
 
-Three settings size the queue and its timing:
+Four settings size the buffers and set the timing:
 
 | Setting | Default | Effect |
 |---------|---------|--------|
-| `Builder::queue_len` | 1024 | Lines the queue holds before new ones are dropped. |
-| `Builder::message_capacity` | 400 bytes | The longest message a line carries before it is cut off. |
+| `Builder::buffer_count` | 1024 | Buffers in the pool. A line takes one, or more when its message is longer than a buffer. |
+| `Builder::buffer_size` | 256 bytes | The size of each buffer. |
+| `Builder::max_message_len` | 4096 bytes | The longest message a line carries before it is cut off. |
 | `Builder::poll_interval` | 20 ms | How often the writer looks at the queue, and so how late a line can reach the output. |
 
-The queue takes about `queue_len × (message_capacity + 100)` bytes, so about 500 kB with the defaults.
+The pool and the queue take about `buffer_count × (buffer_size + 150)` bytes, so about 400 kB with the defaults.
+A buffer size that fits the usual message keeps most lines to one buffer, and so the most lines in the queue.
 
 ## Filtering
 
@@ -250,7 +256,7 @@ It runs on the writer thread, so it may allocate.
 ## Proof that there's no stopping it
 
 `tests/no_alloc.rs` installs a counting global allocator and logs from a thread with it armed.
-It logs ordinary lines, a line too long for the buffer, and a flood that fills the queue, and checks that the thread neither allocated nor freed anything.
+It logs ordinary lines, a line that spans several buffers, a line longer than the maximum message length, a line that empties the pool, and a flood that fills the queue, and checks that the thread neither allocated nor freed anything.
 `tests/check_alloc.rs` checks that `check-alloc` marks a log call whose argument allocates in `Display`, and only that one.
 
 ## Licence

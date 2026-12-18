@@ -16,17 +16,19 @@ the logging path.
 logging thread                          writer thread ("dont-stop-me-now")
 ─────────────                           ───────────────────────────────────
 level check (atomic + module filters)   park_timeout(poll_interval)
-pop buffer from pool (lock-free)        pop queue → format line → write sink
-SystemTime::now()                       push buffer back to pool
-fmt::write into fixed buffer            report dropped-line count
-push slot to queue (lock-free)          handle flush requests
+pop buffer from pool (lock-free)        pop queue → join chain into message
+SystemTime::now()                       push buffers back to pool
+fmt::write, more buffers as needed      format line → write sink
+push slot to queue (lock-free)          report dropped-line count
+                                        handle flush requests
                                         rotation, timezone, file I/O
 ```
 
 - `src/lib.rs`: `Builder`, `Handle`, `Logger` (the `log::Log` impl, runs on logging threads),
   `Writer` (runs on the writer thread), `Shared` (the `ArrayQueue` pool + queue), `Filter`
-  (default level + module filters), `SlotWriter` (fixed-buffer `fmt::Write` that cuts off at a
-  char boundary).
+  (default level + module filters), `Buffer` (a message buffer with a `next` link),
+  `SlotWriter` (`fmt::Write` that fills a chain of buffers from the pool), `join_chain` (writer
+  side, copies the chain into one message and returns the buffers).
 - `src/file.rs`: `FileOptions`, `RotatingFile`. Writer-thread only, may allocate freely.
 - `src/format.rs`: `Format`, `TimeFormat`, `LocalTime`, `UtcTime`. Writer-thread only.
 - `src/check.rs`: `check-alloc` feature. `CheckingAllocator`, a `GlobalAlloc` wrapper that flags
@@ -35,9 +37,15 @@ push slot to queue (lock-free)          handle flush requests
 Key invariants in `lib.rs`:
 
 - All buffers are allocated once in `Builder::start` and moved between pool and queue by
-  ownership. They are never allocated or freed on the logging path.
-- The queue is sized to hold every buffer, so a push never fails; if the pool is empty the line
-  is dropped and counted (`dropped` counter, reported by the writer as a WARN line).
+  ownership. They are never allocated or freed on the logging path. A message longer than one
+  buffer takes more from the pool and links them through `next`, which only moves a `Box`.
+- The chain runs from the last buffer to the first, so linking needs no tail pointer. Every
+  buffer but the last is full, so the slot's total `len` is enough to join it.
+- The queue is sized to hold every buffer, and a slot holds at least one, so a push never fails.
+  If the pool is empty at the start of a line, the line is dropped and counted (`dropped`
+  counter, reported by the writer as a WARN line). If it runs out partway, the line is cut off.
+- `max_message_len` caps the buffers one message can take, so one huge message can't drain the
+  pool.
 - Only the message is formatted on the logging thread, because the arguments borrow the caller's
   values. Everything else (time text, layout, I/O) happens on the writer thread.
 - Module filters are fixed in `Builder::start` and only read afterwards, so filtering needs no
@@ -49,6 +57,7 @@ Key invariants in `lib.rs`:
   `flush_state` condvar. The writer's `StopGuard` sets `stopped` when the thread ends, also by a
   panic, so a flush never waits for a writer that is gone.
 - `SlotWriter` truncates at a character boundary and returns `Err(fmt::Error)` to stop formatting.
+  A character may be split between two buffers, since only the joined message must be UTF-8.
 
 ## Build and test
 

@@ -112,8 +112,8 @@ fn main() {
             // The source location helps to find a call marked by `check-alloc`.
             location: cfg!(feature = "check-alloc"),
         })
-        // Small, to show what happens when the queue is full. The default is 1024.
-        .queue_len(16)
+        // Few buffers, to show what happens when the queue is full. The default is 1024.
+        .buffer_count(16)
         .start()
         .expect("can't start the logger");
 
