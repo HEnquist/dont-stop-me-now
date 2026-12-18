@@ -10,9 +10,9 @@ pub use check::{CheckingAllocator, allocating_log_calls};
 
 use std::fmt;
 use std::io::{self, Write};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
-use std::thread::JoinHandle;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::thread::{JoinHandle, Thread};
 use std::time::{Duration, SystemTime};
 
 use crossbeam_queue::ArrayQueue;
@@ -104,6 +104,7 @@ enum Output {
 /// Sets up the logger. [`Builder::start`] installs it as the logger of the `log` crate.
 pub struct Builder {
     level: LevelFilter,
+    modules: Vec<(String, LevelFilter)>,
     output: Output,
     format: LineFormat,
     queue_len: usize,
@@ -116,12 +117,26 @@ impl Builder {
     pub fn new(level: LevelFilter) -> Self {
         Builder {
             level,
+            modules: Vec::new(),
             output: Output::Stderr,
             format: LineFormat::Parts(Format::default()),
             queue_len: DEFAULT_QUEUE_LEN,
             message_capacity: DEFAULT_MESSAGE_CAPACITY,
             poll_interval: DEFAULT_POLL_INTERVAL,
         }
+    }
+
+    /// A level of its own for a module and the modules below it, in place of the level given
+    /// to [`Builder::new`].
+    ///
+    /// It applies to the log calls whose target is `module`, or starts with `module` followed
+    /// by `::`. The target is the module path of the log call, unless the call gives another.
+    /// When several modules match, the longest one wins.
+    /// Giving the same module again replaces its level.
+    pub fn module_level(mut self, module: &str, level: LevelFilter) -> Self {
+        self.modules.retain(|(m, _)| m != module);
+        self.modules.push((module.to_owned(), level));
+        self
     }
 
     /// Log to stderr, the default.
@@ -182,19 +197,21 @@ impl Builder {
             let _ = free.push(vec![0; self.message_capacity].into_boxed_slice());
         }
         let shared = Arc::new(Shared {
+            filter: Filter::new(self.level, self.modules),
             free,
             queue: ArrayQueue::new(self.queue_len),
             dropped: AtomicU64::new(0),
             running: AtomicBool::new(true),
+            writer: OnceLock::new(),
             flush_requested: AtomicU64::new(0),
-            flush_done: Mutex::new(0),
+            flush_state: Mutex::new(FlushState::default()),
             flushed: Condvar::new(),
         });
         log::set_boxed_logger(Box::new(Logger {
             shared: Arc::clone(&shared),
         }))
         .map_err(|_| Error::AlreadySet)?;
-        log::set_max_level(self.level);
+        log::set_max_level(shared.filter.max_level(self.level));
         let writer = Writer {
             shared: Arc::clone(&shared),
             sink,
@@ -206,6 +223,7 @@ impl Builder {
         let thread = std::thread::Builder::new()
             .name("dont-stop-me-now".into())
             .spawn(move || writer.run(poll_interval))?;
+        let _ = shared.writer.set(thread.thread().clone());
         Ok(Handle {
             shared,
             thread: Some(thread),
@@ -221,30 +239,19 @@ pub struct Handle {
 }
 
 impl Handle {
-    /// Changes the level.
+    /// Changes the level given to [`Builder::new`].
+    /// The modules given to [`Builder::module_level`] keep their own.
     pub fn set_level(&self, level: LevelFilter) {
-        log::set_max_level(level);
+        let filter = &self.shared.filter;
+        filter.level.store(level as usize, Ordering::Relaxed);
+        log::set_max_level(filter.max_level(level));
     }
 
     /// Waits until every line logged before this call is written and flushed.
     /// Blocks, so call it from a thread that may wait.
+    /// `log::logger().flush()` does the same, for code that doesn't hold the handle.
     pub fn flush(&self) {
-        let Some(thread) = &self.thread else { return };
-        let target = self.shared.flush_requested.fetch_add(1, Ordering::AcqRel) + 1;
-        thread.thread().unpark();
-        let mut done = self
-            .shared
-            .flush_done
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        while *done < target && !thread.is_finished() {
-            done = self
-                .shared
-                .flushed
-                .wait_timeout(done, Duration::from_millis(100))
-                .unwrap_or_else(|e| e.into_inner())
-                .0;
-        }
+        self.shared.flush();
     }
 }
 
@@ -258,15 +265,110 @@ impl Drop for Handle {
     }
 }
 
+/// Decides which log calls get through. Read on the threads that log, so it only does atomic
+/// loads and string comparisons.
+struct Filter {
+    /// The level outside the module filters, as `LevelFilter as usize`.
+    level: AtomicUsize,
+    /// The module filters, longest first. Fixed at start.
+    modules: Box<[(Box<str>, LevelFilter)]>,
+}
+
+impl Filter {
+    fn new(level: LevelFilter, modules: Vec<(String, LevelFilter)>) -> Self {
+        let mut modules: Vec<(Box<str>, LevelFilter)> = modules
+            .into_iter()
+            .map(|(module, level)| (module.into_boxed_str(), level))
+            .collect();
+        // Longest first, so that the first match is the most specific one.
+        modules.sort_by_key(|(module, _)| std::cmp::Reverse(module.len()));
+        Filter {
+            level: AtomicUsize::new(level as usize),
+            modules: modules.into_boxed_slice(),
+        }
+    }
+
+    fn level_for(&self, target: &str) -> LevelFilter {
+        for (module, level) in &self.modules {
+            if in_module(target, module) {
+                return *level;
+            }
+        }
+        match self.level.load(Ordering::Relaxed) {
+            0 => LevelFilter::Off,
+            1 => LevelFilter::Error,
+            2 => LevelFilter::Warn,
+            3 => LevelFilter::Info,
+            4 => LevelFilter::Debug,
+            _ => LevelFilter::Trace,
+        }
+    }
+
+    /// The most verbose level of all, for `log::set_max_level`.
+    /// The `log` crate skips a call above it before the logger sees it.
+    fn max_level(&self, level: LevelFilter) -> LevelFilter {
+        self.modules.iter().map(|(_, l)| *l).fold(level, Ord::max)
+    }
+}
+
+/// Whether `target` is `module` or a module below it.
+fn in_module(target: &str, module: &str) -> bool {
+    target
+        .strip_prefix(module)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with("::"))
+}
+
 struct Shared {
+    filter: Filter,
     /// The message buffers not in use, all allocated at start.
     free: ArrayQueue<Box<[u8]>>,
     queue: ArrayQueue<Slot>,
     dropped: AtomicU64,
     running: AtomicBool,
+    /// The writer thread, to wake it for a flush. Set right after it is spawned.
+    writer: OnceLock<Thread>,
     flush_requested: AtomicU64,
-    flush_done: Mutex<u64>,
+    flush_state: Mutex<FlushState>,
     flushed: Condvar,
+}
+
+impl Shared {
+    /// Waits until every line logged before the call is written and flushed, or until the
+    /// writer has stopped.
+    fn flush(&self) {
+        let Some(writer) = self.writer.get() else {
+            return;
+        };
+        // The writer can't wait for itself, for example from a format function.
+        if writer.id() == std::thread::current().id() {
+            return;
+        }
+        let target = self.flush_requested.fetch_add(1, Ordering::AcqRel) + 1;
+        writer.unpark();
+        let mut state = self.flush_state.lock().unwrap_or_else(|e| e.into_inner());
+        while state.done < target && !state.stopped {
+            state = self.flushed.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+#[derive(Default)]
+struct FlushState {
+    /// The last flush request the writer has completed.
+    done: u64,
+    /// Set when the writer thread ends, so that a flush doesn't wait for it forever.
+    stopped: bool,
+}
+
+/// Marks the writer as stopped when it ends, also by a panic.
+struct StopGuard(Arc<Shared>);
+
+impl Drop for StopGuard {
+    fn drop(&mut self) {
+        let mut state = self.0.flush_state.lock().unwrap_or_else(|e| e.into_inner());
+        state.stopped = true;
+        self.0.flushed.notify_all();
+    }
 }
 
 /// A log line on its way through the queue.
@@ -332,7 +434,7 @@ struct Logger {
 
 impl log::Log for Logger {
     fn enabled(&self, metadata: &log::Metadata) -> bool {
-        metadata.level() <= log::max_level()
+        metadata.level() <= self.shared.filter.level_for(metadata.target())
     }
 
     fn log(&self, record: &log::Record) {
@@ -381,7 +483,10 @@ impl log::Log for Logger {
         }
     }
 
-    fn flush(&self) {}
+    /// Waits like [`Handle::flush`]. The `log` macros never call this, only code that asks to.
+    fn flush(&self) {
+        self.shared.flush();
+    }
 }
 
 enum Sink {
@@ -416,6 +521,7 @@ struct Writer {
 
 impl Writer {
     fn run(mut self, poll_interval: Duration) {
+        let _stop_guard = StopGuard(Arc::clone(&self.shared));
         loop {
             // Read before emptying the queue, so that every line logged before a stop or a
             // flush request is written before it is acknowledged.
@@ -446,16 +552,16 @@ impl Writer {
             if wrote {
                 report(self.sink.flush());
             }
-            let mut done = self
+            let mut state = self
                 .shared
-                .flush_done
+                .flush_state
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            if *done < flush_target {
-                *done = flush_target;
+            if state.done < flush_target {
+                state.done = flush_target;
                 self.shared.flushed.notify_all();
             }
-            drop(done);
+            drop(state);
             if stopping {
                 return;
             }
@@ -548,5 +654,41 @@ mod tests {
         let (text, truncated) = format_into(format_args!("{exact}"));
         assert_eq!(text, exact);
         assert!(!truncated);
+    }
+
+    #[test]
+    fn module_boundaries() {
+        assert!(in_module("tungstenite", "tungstenite"));
+        assert!(in_module("tungstenite::protocol", "tungstenite"));
+        assert!(!in_module("tungstenite_extra", "tungstenite"));
+        assert!(!in_module("tung", "tungstenite"));
+        assert!(!in_module("app::tungstenite", "tungstenite"));
+    }
+
+    #[test]
+    fn longest_module_wins() {
+        // Given shortest first, to check that the order doesn't matter.
+        let filter = Filter::new(
+            LevelFilter::Info,
+            vec![
+                ("app".into(), LevelFilter::Warn),
+                ("app::device".into(), LevelFilter::Trace),
+            ],
+        );
+        assert_eq!(filter.level_for("other"), LevelFilter::Info);
+        assert_eq!(filter.level_for("app"), LevelFilter::Warn);
+        assert_eq!(filter.level_for("app::config"), LevelFilter::Warn);
+        assert_eq!(filter.level_for("app::device"), LevelFilter::Trace);
+        assert_eq!(filter.level_for("app::device::wasapi"), LevelFilter::Trace);
+        assert_eq!(filter.max_level(LevelFilter::Info), LevelFilter::Trace);
+    }
+
+    #[test]
+    fn level_round_trips_through_the_atomic() {
+        let filter = Filter::new(LevelFilter::Off, Vec::new());
+        for level in LevelFilter::iter() {
+            filter.level.store(level as usize, Ordering::Relaxed);
+            assert_eq!(filter.level_for("any"), level);
+        }
     }
 }

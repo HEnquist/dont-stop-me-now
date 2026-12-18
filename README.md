@@ -5,14 +5,25 @@
 A logger for the [`log`](https://crates.io/crates/log) crate that never allocates or blocks on the thread that logs.
 It is made for audio callbacks and other real-time threads, where a log call must not call the allocator, take a lock, or wait for the console or the disk.
 
+## Scope
+
+*I'm a racing car...*
+
+Like a racing car, this logger only has what it must have.
+There are no colours, no structured key-value fields, no mini-language for the layout of a line, and only one output at a time.
+A line format of one's own, such as JSON, is possible with `Builder::format_fn`.
+Everything on the logging thread has to fit the rule of never allocating or blocking, and a small crate keeps that easy to check.
+Pick it for the non-allocating, non-blocking behaviour, not for the feature list.
+
 ## How it never stops
 
-A log call does four things on the thread that logs:
+A log call does five things on the thread that logs:
 
-- It checks the level, which in the `log` crate is an atomic load.
-- It takes a timestamp with `SystemTime::now()`, which on Windows, Linux and macOS usually reads a clock in user space without a syscall.
-- It takes a free buffer from a pool and formats the message into it.
+- It checks the level, which is an atomic load, plus a few string comparisons when there are [module filters](#filtering).
+- It takes a free buffer from a pool.
   The buffers are allocated once at start, 400 bytes each by default.
+- It takes a timestamp with `SystemTime::now()`, which on Windows, Linux and macOS usually reads a clock in user space without a syscall.
+- It formats the message into the buffer.
   A longer message is cut off at a character boundary and marked `[cut off]`.
 - It pushes the buffer, with the timestamp, the level and the location of the call, into a bounded lock-free queue.
 
@@ -33,23 +44,25 @@ Dropping is the price of never stopping.
 The alternatives are to wait for room, which blocks, or to grow the queue, which allocates.
 Make the queue large enough for the bursts the application produces, with `Builder::queue_len`.
 
-## If `Display` allocates, you are not having a good time
+## If `Display` or `Debug` allocates, you are not having a good time
 
-The message is formatted on the thread that logs.
+The message is formatted on the thread that logs, with `Display` for `{}` and `Debug` for `{:?}`.
+There is no way around this.
+The arguments are borrowed from the caller and gone once the log call returns, so formatting them later would mean first copying each one into an owned value on the heap, which allocates, and which most types don't support anyway.
 Whatever the `Display` or `Debug` implementation of an argument does, it does on that thread, and no logger can stop it.
 __If an argument allocates or takes a lock while formatting, the log call allocates or blocks, and the guarantee is gone.__
 
-- Integers, floats, `bool`, `char`, `&str` and `String` format without allocating, and so does a type whose `Display` only writes those.
+- Integers, floats, `bool`, `char`, `&str` and `String` format without allocating, in both `Display` and `Debug`, and so does a type whose implementations only write those.
 - `format!`, `to_string()` and `String` concatenation in the arguments allocate before the logger is even called.
-- Many error types allocate in `Display`.
+- Many error types allocate in `Display` or `Debug`.
   An `io::Error` from the operating system looks up its message text into a new `String`, for example.
-- A type that takes a lock in `Display`, such as one that reads a `Mutex`, blocks.
+- A type that takes a lock in `Display` or `Debug`, such as one that reads a `Mutex`, blocks.
 
 On a thread that must not allocate, log the plain values, such as an error code, and turn them into text somewhere else.
 
 ## Finding the log calls that stop you
 
-There is no need to read the `Display` implementations of every argument.
+There is no need to read the `Display` or `Debug` implementations of every argument.
 The `check-alloc` feature finds the offending log calls while the program runs.
 It adds `CheckingAllocator`, a global allocator that passes every call on to the system allocator.
 The logger arms it while it formats a message, and a line whose formatting allocated or freed memory ends in `[allocated while formatting]`.
@@ -130,12 +143,20 @@ log.flush();
 drop(log);
 ```
 
+`examples/audio_thread.rs` logs from a simulated audio callback, with a module filter, a level change at runtime, a full queue, and a log call that `check-alloc` marks.
+Run it with `cargo run --example audio_thread`, and add `--features check-alloc` to see the mark.
+
 `Builder::start` installs the logger in the `log` crate, so it can be called once per process.
 It returns a `Handle`, and the logger runs until the handle is dropped.
 Log calls after that are dropped.
 
 `Handle::flush` waits until every line logged before the call is written.
 It blocks, so call it from a thread that may wait, for example before the process exits.
+`log::logger().flush()` does the same, for code that doesn't hold the handle.
+The `log` macros never call it.
+
+`std::process::exit` doesn't run destructors, so the handle isn't dropped and the lines still in the queue are lost.
+Flush before calling it.
 
 Three settings size the queue and its timing:
 
@@ -146,6 +167,33 @@ Three settings size the queue and its timing:
 | `Builder::poll_interval` | 20 ms | How often the writer looks at the queue, and so how late a line can reach the output. |
 
 The queue takes about `queue_len × (message_capacity + 100)` bytes, so about 500 kB with the defaults.
+
+## Filtering
+
+`Builder::new` takes the level for all log calls.
+`Builder::module_level` gives a module, and the modules below it, a level of its own:
+
+```rust no_run
+use log::LevelFilter;
+
+let log = dont_stop_me_now::Builder::new(LevelFilter::Debug)
+    .module_level("tungstenite", LevelFilter::Warn)
+    .module_level("app::device", LevelFilter::Trace)
+    .start()
+    .unwrap();
+```
+
+A module filter matches the *target* of a log call, which is its module path unless the call gives another with `target:`.
+`tungstenite` matches `tungstenite` and `tungstenite::protocol`, but not `tungstenite_extra`.
+When several filters match, the longest one wins.
+
+The filters are fixed once the logger has started.
+`Handle::set_level` changes the level for everything outside them.
+
+The `log` crate skips a log call above `log::max_level()` before the logger sees it, and the logger sets that to the most verbose of all its levels.
+A call that gets past that check but not past its module filter costs a few string comparisons on the thread that logs.
+It is rejected before it takes a buffer or formats anything.
+Without module filters, the check is a single atomic load.
 
 ## Output
 
@@ -185,6 +233,7 @@ The time is one of these `TimeFormat` values:
 | `SinceStart` | `   12.345`, seconds since the logger started |
 
 The default is local time, level and module path.
+A line without a source file, such as the writer's own warning about dropped lines, has no location part.
 
 For a format that `Format` can't express, `Builder::format_fn` takes a function that writes the line.
 It runs on the writer thread, so it may allocate.

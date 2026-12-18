@@ -10,6 +10,7 @@ repository = "https://github.com/HEnquist/dont-stop-me-now"
 keywords = ["log", "logging", "real-time", "audio", "lock-free"]
 categories = ["development-tools::debugging"]
 readme = "README.md"
+exclude = ["AGENTS.md"]
 
 [package.metadata.docs.rs]
 all-features = true
