@@ -11,7 +11,7 @@ It is made for audio callbacks and other real-time threads, where a log call mus
 
 Like a racing car, this logger only has what it must have.
 There are no colours, no structured key-value fields, no mini-language for the layout of a line, and only one output at a time.
-A line format of one's own, such as JSON, is possible with `Builder::format_fn`.
+A line format of one's own, such as JSON, is possible with `Builder::format_fn`, see [Format](#format).
 Everything on the logging thread has to fit the rule of never allocating or blocking, and a small crate keeps that easy to check.
 Pick it for the non-allocating, non-blocking behaviour, not for the feature list.
 
@@ -244,6 +244,12 @@ A line without a source file, such as the writer's own warning about dropped lin
 For a format that `Format` can't express, `Builder::format_fn` takes a function that writes the line.
 It runs on the writer thread, so it may allocate.
 `LocalTime` and `UtcTime` print a timestamp the same way the built-in format does.
+The writer adds no `[cut off]` or `[allocated while formatting]` marks after a format function, since they would break a format such as JSON.
+The function finds them in `Line::truncated` and `Line::allocated`, and marks them its own way.
+
+`examples/custom_format.rs` has format functions for lines similar to those of other logging tools: JSON, logfmt, and the classic log4j pattern.
+It also has one that colours the level with ANSI escape codes, for a terminal.
+Run it with `cargo run --example custom_format -- json`, or with `logfmt`, `log4j` or `color`.
 
 ## Limitations
 
