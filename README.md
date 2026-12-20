@@ -3,7 +3,22 @@
 *...'cause I'm having a good time.*
 
 A logger for the [`log`](https://crates.io/crates/log) crate that never allocates or blocks on the thread that logs.
-It is made for audio callbacks and other real-time threads, where a log call must not call the allocator, take a lock, or wait for the console or the disk.
+It is made for audio callbacks and other real-time threads, which have a deadline for every cycle, often only a few milliseconds away.
+On an audio thread, a missed deadline is a dropout you can hear.
+A log call can miss the deadline in two ways:
+
+- Waiting for I/O.
+  An ordinary logger writes each line to the console or a file before the log call returns.
+  The write is a system call, and it is usually quick, but it can take milliseconds when the console is slow or the disk is busy.
+  Many loggers also take a lock around the output, so one thread can end up waiting for another thread's write.
+- Allocating.
+  All threads share the allocator, and it may take a lock or ask the operating system for more memory.
+  It is usually fast, but there is no upper limit on how long one call can take.
+
+Loggers that call themselves asynchronous or non-blocking usually solve only the first problem.
+They hand the writing to another thread, but the log call still formats the message into a new `String` before sending it through a channel, and that allocates.
+Some also wait when the channel is full.
+This logger does neither, see [How it never stops](#how-it-never-stops).
 
 ## Scope
 
