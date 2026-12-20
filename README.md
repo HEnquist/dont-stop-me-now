@@ -288,4 +288,9 @@ It logs ordinary lines, a line that spans several buffers, a line longer than th
 
 ## Licence
 
-MIT, see the `LICENSE` file.
+Licensed under either of:
+
+- Apache License, Version 2.0, see the `LICENSE-APACHE` file,
+- MIT license, see the `LICENSE-MIT` file,
+
+at your option.
