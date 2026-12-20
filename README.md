@@ -19,6 +19,8 @@ Loggers that call themselves asynchronous or non-blocking usually solve only the
 They hand the writing to another thread, but the log call still formats the message into a new `String` before sending it through a channel, and that allocates.
 Some also wait when the channel is full.
 This logger does neither, see [How it never stops](#how-it-never-stops).
+The one part no logger controls is the formatting of the arguments.
+Their `Display` and `Debug` implementations run on the thread that logs, and if they allocate or take a lock, so does the log call, see [If `Display` or `Debug` allocates](#if-display-or-debug-allocates-you-are-not-having-a-good-time).
 
 ## Scope
 
@@ -31,6 +33,8 @@ Everything on the logging thread has to fit the rule of never allocating or bloc
 Pick it for the non-allocating, non-blocking behaviour, not for the feature list.
 
 ## How it never stops
+
+*The show must go on...* (Wrong song? No, we are doing a Queen medley.)
 
 A log call does five things on the thread that logs:
 
@@ -275,6 +279,8 @@ Run it with `cargo run --example custom_format -- json`, or with `logfmt`, `log4
 - A line reaches the output up to one poll interval after the log call.
 
 ## Proof that there's no stopping it
+
+*Is this the real life? Is this just fantasy?* (Medley, remember?)
 
 `tests/no_alloc.rs` installs a counting global allocator and logs from a thread with it armed.
 It logs ordinary lines, a line that spans several buffers, a line longer than the maximum message length, a line that empties the pool, and a flood that fills the queue, and checks that the thread neither allocated nor freed anything.
