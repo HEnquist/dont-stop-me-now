@@ -5,12 +5,12 @@ edition = "2024"
 rust-version = "1.88"
 authors = ["HEnquist <henrik.enquist@gmail.com>"]
 description = "A logger for the log crate that never allocates or blocks on the thread that logs"
-license = "MIT"
+license = "MIT OR Apache-2.0"
 repository = "https://github.com/HEnquist/dont-stop-me-now"
 keywords = ["log", "logging", "real-time", "audio", "lock-free"]
 categories = ["development-tools::debugging"]
 readme = "README.md"
-exclude = ["AGENTS.md"]
+exclude = ["AGENTS.md", ".github", ".gitignore"]
 
 [package.metadata.docs.rs]
 all-features = true

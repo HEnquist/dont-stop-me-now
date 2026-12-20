@@ -1,7 +1,7 @@
 on:
   push:
     tags:
-      - '*'
+      - 'v*'
 
 name: Publish on crates.io
 
@@ -10,13 +10,34 @@ jobs:
     name: Publish
     runs-on: ubuntu-latest
     steps:
+      - name: Check that the tag is a version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          # vX.Y.Z, with an optional semver pre-release and build metadata suffix.
+          re='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(0|[1-9][0-9]*|[0-9]*[a-zA-Z-][0-9a-zA-Z-]*)(\.(0|[1-9][0-9]*|[0-9]*[a-zA-Z-][0-9a-zA-Z-]*))*)?(\+[0-9a-zA-Z-]+(\.[0-9a-zA-Z-]+)*)?$'
+          if [[ ! "$TAG" =~ $re ]]; then
+            echo "::error::Tag '$TAG' is not a version tag like v1.2.3 or v1.2.3-rc.1"
+            exit 1
+          fi
+
       - name: Checkout sources
         uses: actions/checkout@v5
 
       - name: Install toolchain
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Check that the tag matches the version in Cargo.toml
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')
+          if [[ "$TAG" != "v$version" ]]; then
+            echo "::error::Tag '$TAG' does not match version '$version' in Cargo.toml"
+            exit 1
+          fi
+
       - name: Publish
-        run: cargo publish --token ${CARGO_REGISTRY_TOKEN}
+        run: cargo publish
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
