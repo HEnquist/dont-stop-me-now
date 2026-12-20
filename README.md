@@ -3,7 +3,24 @@
 *...'cause I'm having a good time.*
 
 A logger for the [`log`](https://crates.io/crates/log) crate that never allocates or blocks on the thread that logs.
-It is made for audio callbacks and other real-time threads, where a log call must not call the allocator, take a lock, or wait for the console or the disk.
+It is made for audio callbacks and other real-time threads, which have a deadline for every cycle, often only a few milliseconds away.
+On an audio thread, a missed deadline is a dropout you can hear.
+A log call can miss the deadline in two ways:
+
+- Waiting for I/O.
+  An ordinary logger writes each line to the console or a file before the log call returns.
+  The write is a system call, and it is usually quick, but it can take milliseconds when the console is slow or the disk is busy.
+  Many loggers also take a lock around the output, so one thread can end up waiting for another thread's write.
+- Allocating.
+  All threads share the allocator, and it may take a lock or ask the operating system for more memory.
+  It is usually fast, but there is no upper limit on how long one call can take.
+
+Loggers that call themselves asynchronous or non-blocking usually solve only the first problem.
+They hand the writing to another thread, but the log call still formats the message into a new `String` before sending it through a channel, and that allocates.
+Some also wait when the channel is full.
+This logger does neither, see [How it never stops](#how-it-never-stops).
+The one part no logger controls is the formatting of the arguments.
+Their `Display` and `Debug` implementations run on the thread that logs, and if they allocate or take a lock, so does the log call, see [If `Display` or `Debug` allocates](#if-display-or-debug-allocates-you-are-not-having-a-good-time).
 
 ## Scope
 
@@ -11,11 +28,13 @@ It is made for audio callbacks and other real-time threads, where a log call mus
 
 Like a racing car, this logger only has what it must have.
 There are no colours, no structured key-value fields, no mini-language for the layout of a line, and only one output at a time.
-A line format of one's own, such as JSON, is possible with `Builder::format_fn`.
+A line format of one's own, such as JSON, is possible with `Builder::format_fn`, see [Format](#format).
 Everything on the logging thread has to fit the rule of never allocating or blocking, and a small crate keeps that easy to check.
 Pick it for the non-allocating, non-blocking behaviour, not for the feature list.
 
 ## How it never stops
+
+*The show must go on...* (Wrong song? No, we are doing a Queen medley.)
 
 A log call does five things on the thread that logs:
 
@@ -244,6 +263,12 @@ A line without a source file, such as the writer's own warning about dropped lin
 For a format that `Format` can't express, `Builder::format_fn` takes a function that writes the line.
 It runs on the writer thread, so it may allocate.
 `LocalTime` and `UtcTime` print a timestamp the same way the built-in format does.
+The writer adds no `[cut off]` or `[allocated while formatting]` marks after a format function, since they would break a format such as JSON.
+The function finds them in `Line::truncated` and `Line::allocated`, and marks them its own way.
+
+`examples/custom_format.rs` has format functions for lines similar to those of other logging tools: JSON, logfmt, and the classic log4j pattern.
+It also has one that colours the level with ANSI escape codes, for a terminal.
+Run it with `cargo run --example custom_format -- json`, or with `logfmt`, `log4j` or `color`.
 
 ## Limitations
 
@@ -254,6 +279,8 @@ It runs on the writer thread, so it may allocate.
 - A line reaches the output up to one poll interval after the log call.
 
 ## Proof that there's no stopping it
+
+*Is this the real life? Is this just fantasy?* (Medley, remember?)
 
 `tests/no_alloc.rs` installs a counting global allocator and logs from a thread with it armed.
 It logs ordinary lines, a line that spans several buffers, a line longer than the maximum message length, a line that empties the pool, and a flood that fills the queue, and checks that the thread neither allocated nor freed anything.

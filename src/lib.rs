@@ -48,16 +48,21 @@ pub struct Line<'a> {
     pub line: Option<u32>,
     /// The formatted message, at most [`Builder::max_message_len`] bytes.
     pub message: &'a str,
-    /// Whether the message was cut off. The writer marks this after the format function ran.
+    /// Whether the message was cut off. The built-in format marks this with `[cut off]`, a
+    /// format function marks it its own way, if at all.
     pub truncated: bool,
     /// Whether formatting the message allocated. Only found with the `check-alloc` feature
-    /// and `CheckingAllocator` as the global allocator. The writer marks this after the format
-    /// function ran.
+    /// and `CheckingAllocator` as the global allocator. The built-in format marks this with
+    /// `[allocated while formatting]`, a format function marks it its own way, if at all.
     pub allocated: bool,
 }
 
 /// Writes a line, without the line ending, which the writer adds. For a format that
 /// [`Format`] can't express.
+///
+/// The writer adds no `[cut off]` or `[allocated while formatting]` marks after it, since they
+/// would break a format such as JSON. The function finds them in [`Line::truncated`] and
+/// [`Line::allocated`].
 pub type FormatFn = fn(&mut dyn Write, &Line) -> io::Result<()>;
 
 #[derive(Clone, Copy)]
@@ -163,6 +168,7 @@ impl Builder {
     }
 
     /// A format function of one's own, in place of [`Builder::format`].
+    /// See `examples/custom_format.rs` for JSON, logfmt and log4j-like lines.
     pub fn format_fn(mut self, format: FormatFn) -> Self {
         self.format = LineFormat::Custom(format);
         self
@@ -679,16 +685,19 @@ impl Writer {
 
     fn write(&mut self, line: &Line) {
         self.text.clear();
-        report(match self.format {
-            LineFormat::Parts(format) => format.write(&mut self.text, line, self.start),
-            LineFormat::Custom(format) => format(&mut self.text, line),
-        });
-        if line.truncated {
-            self.text.extend_from_slice(b" [cut off]");
-        }
-        if line.allocated {
-            self.text
-                .extend_from_slice(b" [allocated while formatting]");
+        match self.format {
+            LineFormat::Parts(format) => {
+                report(format.write(&mut self.text, line, self.start));
+                if line.truncated {
+                    self.text.extend_from_slice(b" [cut off]");
+                }
+                if line.allocated {
+                    self.text
+                        .extend_from_slice(b" [allocated while formatting]");
+                }
+            }
+            // A format function marks these its own way.
+            LineFormat::Custom(format) => report(format(&mut self.text, line)),
         }
         self.text.push(b'\n');
         report(self.sink.write_line(&self.text, line.time));
