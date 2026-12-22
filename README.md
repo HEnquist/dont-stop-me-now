@@ -286,6 +286,13 @@ Run it with `cargo run --example custom_format -- json`, or with `logfmt`, `log4
 It logs ordinary lines, a line that spans several buffers, a line longer than the maximum message length, a line that empties the pool, and a flood that fills the queue, and checks that the thread neither allocated nor freed anything.
 `tests/check_alloc.rs` checks that `check-alloc` marks a log call whose argument allocates in `Display`, and only that one.
 
+## Contributing
+
+Bug fixes and small changes can go straight to a pull request.
+For anything larger, open an issue first and wait for a reply from the maintainer before writing the code.
+A larger pull request without that discussion is closed.
+See the [contribution guidelines](https://github.com/HEnquist/dont-stop-me-now/blob/master/CONTRIBUTING.md).
+
 ## Licence
 
 Licensed under either of:
