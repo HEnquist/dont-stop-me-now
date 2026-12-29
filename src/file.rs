@@ -5,7 +5,7 @@ use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use jiff::civil::Date;
+use jiff::civil::{Date, DateTime};
 use jiff::tz::TimeZone;
 use jiff::{Timestamp, ZonedDateTime};
 
@@ -125,10 +125,13 @@ impl RotatingFile {
     /// Renames the file and starts a new one. When the rename fails, logging goes on in the
     /// old file and the error is returned.
     fn rotate(&mut self, date: Date) -> io::Result<()> {
+        let mut rotated = self.archives()?;
+        let now = ZonedDateTime::now().datetime();
+        let next = rotated_path(&self.options.path, &rotated, now)?;
         if let Some(mut file) = self.file.take() {
             file.flush()?;
         }
-        let renamed = fs::rename(&self.options.path, rotated_path(&self.options.path));
+        let renamed = fs::rename(&self.options.path, &next.path);
         let file = if renamed.is_ok() {
             File::create(&self.options.path)?
         } else {
@@ -138,40 +141,120 @@ impl RotatingFile {
         self.file = Some(BufWriter::new(file));
         self.date = date;
         renamed?;
-        self.clean_up()
+        // 本轮新归档排在队末。重命名会移动链接本身，链接不占保留名额。
+        if self.options.keep.is_some() && fs::symlink_metadata(&next.path)?.is_file() {
+            rotated.push(next);
+        }
+        self.clean_up(rotated)
+    }
+
+    fn archives(&self) -> io::Result<Vec<Archive>> {
+        let mut rotated = Vec::new();
+        if self.options.keep.is_none() {
+            return Ok(rotated);
+        }
+        let path = &self.options.path;
+        for entry in fs::read_dir(folder(path))? {
+            let entry = entry?;
+            let candidate = entry.path();
+            if let Some((time, counter)) = archive_key(path, &candidate)
+                && entry.file_type()?.is_file()
+            {
+                rotated.push(Archive {
+                    time,
+                    counter,
+                    path: candidate,
+                });
+            }
+        }
+        rotated.sort_unstable_by(|a, b| a.time.cmp(&b.time).then(a.counter.cmp(&b.counter)));
+        Ok(rotated)
     }
 
     /// Deletes the oldest rotated files beyond `keep`.
-    fn clean_up(&self) -> io::Result<()> {
+    fn clean_up(&self, rotated: Vec<Archive>) -> io::Result<()> {
         let Some(keep) = self.options.keep else {
             return Ok(());
         };
-        let (stem, extension) = stem_and_extension(&self.options.path);
-        let prefix = format!("{stem}_");
-        let mut rotated: Vec<PathBuf> = fs::read_dir(folder(&self.options.path))?
-            .filter_map(|entry| entry.ok())
-            .map(|entry| entry.path())
-            .filter(|path| {
-                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                    return false;
-                };
-                let Some(rest) = name.strip_prefix(&prefix) else {
-                    return false;
-                };
-                // The timestamp starts with the year, which tells a rotated file apart from
-                // another file whose name happens to share the stem.
-                let dated = rest.starts_with(|c: char| c.is_ascii_digit());
-                let (_, path_extension) = stem_and_extension(path);
-                dated && path_extension == extension
-            })
-            .collect();
-        // The timestamps sort by name, oldest first.
-        rotated.sort();
         let excess = rotated.len().saturating_sub(keep);
-        for path in &rotated[..excess] {
-            fs::remove_file(path)?;
+        for archive in &rotated[..excess] {
+            fs::remove_file(&archive.path)?;
         }
         Ok(())
+    }
+}
+
+const ARCHIVE_TIME: &str = "%Y-%m-%d_%H-%M-%S";
+
+struct Archive {
+    time: String,
+    counter: u64,
+    path: PathBuf,
+}
+
+fn archive_key(path: &Path, candidate: &Path) -> Option<(String, u64)> {
+    if candidate.extension() != path.extension() {
+        return None;
+    }
+    let rest = candidate
+        .file_stem()?
+        .as_encoded_bytes()
+        .strip_prefix(path.file_stem()?.as_encoded_bytes())?
+        .strip_prefix(b"_")?;
+    let (time, suffix) = std::str::from_utf8(rest).ok()?.split_at_checked(19)?;
+    let date = DateTime::strptime(ARCHIVE_TIME, time).ok()?;
+    // 排除解析器会自动修正的时间，例如第 60 秒。
+    let canonical = date.strftime(ARCHIVE_TIME).to_string();
+    if canonical != time {
+        return None;
+    }
+    let counter = if suffix.is_empty() {
+        0
+    } else {
+        let digits = suffix.strip_prefix('_')?;
+        if !matches!(digits.as_bytes().first(), Some(b'1'..=b'9')) {
+            return None;
+        }
+        digits.parse().ok()?
+    };
+    Some((canonical, counter))
+}
+
+fn rotated_path(path: &Path, rotated: &[Archive], now: DateTime) -> io::Result<Archive> {
+    let time = now.strftime(ARCHIVE_TIME).to_string();
+    // 同秒内从最大序号继续，避免填回已清理的空位。
+    let mut last = rotated
+        .iter()
+        .rev()
+        .find(|a| a.time == time)
+        .map(|a| a.counter);
+    loop {
+        let mut name = path.file_stem().unwrap_or_default().to_os_string();
+        name.push(format!("_{time}"));
+        let mut counter = 0;
+        if let Some(n) = last {
+            counter = n
+                .checked_add(1)
+                .ok_or_else(|| io::Error::other("Log rotation counter overflow"))?;
+            name.push(format!("_{counter}"));
+        }
+        if let Some(ext) = path.extension() {
+            name.push(".");
+            name.push(ext);
+        }
+        let candidate = folder(path).join(name);
+        // 目录和悬空链接也占用名称，不能被重命名覆盖。
+        match fs::symlink_metadata(&candidate) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Ok(Archive {
+                    time,
+                    counter,
+                    path: candidate,
+                });
+            }
+            Err(e) => return Err(e),
+            Ok(_) => last = Some(counter),
+        }
     }
 }
 
@@ -184,34 +267,6 @@ fn folder(path: &Path) -> &Path {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
         _ => Path::new("."),
     }
-}
-
-fn stem_and_extension(path: &Path) -> (String, String) {
-    let stem = path
-        .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let extension = path
-        .extension()
-        .map(|e| e.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    (stem, extension)
-}
-
-/// `<stem>_<local time>.<extension>` next to the file, with a counter added if that is taken.
-fn rotated_path(path: &Path) -> PathBuf {
-    let (stem, extension) = stem_and_extension(path);
-    let time = ZonedDateTime::now()
-        .strftime("%Y-%m-%d_%H-%M-%S")
-        .to_string();
-    let dot = if extension.is_empty() { "" } else { "." };
-    let mut candidate = folder(path).join(format!("{stem}_{time}{dot}{extension}"));
-    let mut counter = 1;
-    while candidate.exists() {
-        candidate = folder(path).join(format!("{stem}_{time}_{counter}{dot}{extension}"));
-        counter += 1;
-    }
-    candidate
 }
 
 fn local_date(time: SystemTime) -> Date {
@@ -266,7 +321,128 @@ mod tests {
             .collect();
         assert_eq!(rotated.len(), 2, "{names:?}");
         assert_eq!(fs::metadata(dir.join("app.log")).unwrap().len(), 80);
+        drop(file);
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn same_second_rotations_keep_the_newest_archives() {
+        // 归档名取自轮转时的本地时钟。只在写入跨秒时重做，内容断言失败不重试。
+        for _ in 0..3 {
+            let dir = scratch("same-second");
+            let path = dir.join("app.log");
+            let mut file =
+                RotatingFile::open(FileOptions::new(&path).rotate_size(1).keep(5)).unwrap();
+            let second = Timestamp::now().as_second();
+            for id in 1..=8 {
+                file.write_line(&[id], SystemTime::now()).unwrap();
+            }
+            let same_second = Timestamp::now().as_second() == second;
+            file.flush().unwrap();
+            drop(file);
+            if !same_second {
+                fs::remove_dir_all(dir).unwrap();
+                continue;
+            }
+            let current = fs::read(path).unwrap();
+            let mut archives: Vec<_> = files_in(&dir)
+                .into_iter()
+                .filter(|name| name != "app.log")
+                .map(|name| fs::read(dir.join(name)).unwrap())
+                .collect();
+            fs::remove_dir_all(dir).unwrap();
+            archives.sort();
+            assert_eq!(current, [8]);
+            assert_eq!(archives, [[3], [4], [5], [6], [7]]);
+            return;
+        }
+        panic!("Could not complete seven rotations in a single second");
+    }
+
+    #[test]
+    fn cleanup_orders_same_second_counters_numerically() {
+        let dir = scratch("numeric-order");
+        let file = RotatingFile::open(FileOptions::new(dir.join("app.log")).keep(2)).unwrap();
+        let archive = |n| dir.join(format!("app_2026-12-16_14-03-27_{n}.log"));
+        for id in 8..=10 {
+            fs::write(archive(id), [id]).unwrap();
+        }
+        file.clean_up(file.archives().unwrap()).unwrap();
+        drop(file);
+        let kept: Vec<_> = (8..=10).filter(|&id| archive(id).exists()).collect();
+        fs::remove_dir_all(dir).unwrap();
+        assert_eq!(kept, [9, 10]);
+    }
+
+    #[test]
+    fn cleanup_ignores_unrelated_files_starting_with_a_digit() {
+        let dir = scratch("unrelated");
+        let file = RotatingFile::open(FileOptions::new(dir.join("app.log")).keep(0)).unwrap();
+        fs::write(dir.join("app_2026_backup.log"), "keep").unwrap();
+        fs::write(dir.join("app_2026-12-16_14-03-27.log"), "old").unwrap();
+        file.clean_up(file.archives().unwrap()).unwrap();
+        drop(file);
+        let names = files_in(&dir);
+        fs::remove_dir_all(dir).unwrap();
+        assert_eq!(names, ["app.log", "app_2026_backup.log"]);
+    }
+
+    #[test]
+    fn matches_only_canonical_archive_names() {
+        let path = Path::new("app.audit.log");
+        let key = |name: &str| archive_key(path, Path::new(name));
+        assert_eq!(key("app.audit_2024-02-29_23-59-59.log").unwrap().1, 0);
+        assert_eq!(key("app.audit_2024-02-29_23-59-59_10.log").unwrap().1, 10);
+        for name in [
+            "app.audit_2025-02-29_23-59-59.log",
+            "app.audit_2024-02-29_23-59-60.log",
+            "app.audit_2024-2-29_23-59-59.log",
+            "app.audit_2024-02-29_23-59-59_0.log",
+            "app.audit_2024-02-29_23-59-59_01.log",
+            "app.audit_2024-02-29_23-59-59_+1.log",
+            "app.audit_2024-02-29_23-59-59_18446744073709551616.log",
+            "app.audit_2024-02-29_23-59-59.bak.log",
+            "app.audit_2024-02-29_23-59-59.txt",
+            "app_2024-02-29_23-59-59.log",
+        ] {
+            assert!(key(name).is_none(), "{name}");
+        }
+    }
+
+    #[test]
+    fn resumes_after_the_largest_counter_without_wrapping() {
+        let dir = scratch("counter");
+        let path = dir.join("app");
+        let now = jiff::civil::date(2026, 12, 16).at(14, 3, 27, 0);
+        let archive = |n| dir.join(format!("app_2026-12-16_14-03-27_{n}"));
+        fs::write(archive(10), "old").unwrap();
+        let file = RotatingFile::open(FileOptions::new(&path).keep(2)).unwrap();
+        let next = || rotated_path(&path, &file.archives().unwrap(), now);
+        assert_eq!(next().unwrap().path, archive(11));
+        fs::write(archive(u64::MAX), "last").unwrap();
+        assert!(next().is_err());
+        drop(file);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_do_not_count_towards_retention() {
+        let dir = scratch("links");
+        let path = dir.join("app.log");
+        fs::write(dir.join("target"), "old").unwrap();
+        std::os::unix::fs::symlink("target", &path).unwrap();
+        let mut file = RotatingFile::open(FileOptions::new(&path).rotate_size(1).keep(0)).unwrap();
+        file.write_line(b"x", SystemTime::now()).unwrap();
+        drop(file);
+        assert_eq!(fs::read(&path).unwrap(), b"x");
+        assert_eq!(fs::read(dir.join("target")).unwrap(), b"old");
+        assert!(
+            fs::read_dir(&dir)
+                .unwrap()
+                .any(|entry| entry.unwrap().path().is_symlink())
+        );
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -286,6 +462,7 @@ mod tests {
             fs::read_to_string(dir.join("app.log")).unwrap(),
             "tomorrow\nlate\n"
         );
+        drop(file);
         fs::remove_dir_all(&dir).unwrap();
     }
 
