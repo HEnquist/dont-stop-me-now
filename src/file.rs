@@ -270,6 +270,68 @@ mod tests {
     }
 
     #[test]
+    fn same_second_rotations_keep_the_newest_archives() {
+        // 归档名取自轮转时的本地时钟。只在写入跨秒时重做，内容断言失败不重试。
+        for _ in 0..3 {
+            let dir = scratch("same-second");
+            let path = dir.join("app.log");
+            let mut file =
+                RotatingFile::open(FileOptions::new(&path).rotate_size(1).keep(5)).unwrap();
+            let second = Timestamp::now().as_second();
+            for id in 1..=8 {
+                file.write_line(&[id], SystemTime::now()).unwrap();
+            }
+            let same_second = Timestamp::now().as_second() == second;
+            file.flush().unwrap();
+            drop(file);
+            if !same_second {
+                fs::remove_dir_all(dir).unwrap();
+                continue;
+            }
+            let current = fs::read(path).unwrap();
+            let mut archives: Vec<_> = files_in(&dir)
+                .into_iter()
+                .filter(|name| name != "app.log")
+                .map(|name| fs::read(dir.join(name)).unwrap())
+                .collect();
+            fs::remove_dir_all(dir).unwrap();
+            archives.sort();
+            assert_eq!(current, [8]);
+            assert_eq!(archives, [[3], [4], [5], [6], [7]]);
+            return;
+        }
+        panic!("Could not complete seven rotations in a single second");
+    }
+
+    #[test]
+    fn cleanup_orders_same_second_counters_numerically() {
+        let dir = scratch("numeric-order");
+        let file = RotatingFile::open(FileOptions::new(dir.join("app.log")).keep(2)).unwrap();
+        let archive = |n| dir.join(format!("app_2026-12-16_14-03-27_{n}.log"));
+        for id in 8..=10 {
+            fs::write(archive(id), [id]).unwrap();
+        }
+        file.clean_up().unwrap();
+        drop(file);
+        let kept: Vec<_> = (8..=10).filter(|&id| archive(id).exists()).collect();
+        fs::remove_dir_all(dir).unwrap();
+        assert_eq!(kept, [9, 10]);
+    }
+
+    #[test]
+    fn cleanup_ignores_unrelated_files_starting_with_a_digit() {
+        let dir = scratch("unrelated");
+        let file = RotatingFile::open(FileOptions::new(dir.join("app.log")).keep(0)).unwrap();
+        fs::write(dir.join("app_2026_backup.log"), "keep").unwrap();
+        fs::write(dir.join("app_2026-12-16_14-03-27.log"), "old").unwrap();
+        file.clean_up().unwrap();
+        drop(file);
+        let names = files_in(&dir);
+        fs::remove_dir_all(dir).unwrap();
+        assert_eq!(names, ["app.log", "app_2026_backup.log"]);
+    }
+
+    #[test]
     fn rotates_on_a_new_day() {
         let dir = scratch("daily");
         let options = FileOptions::new(dir.join("app.log")).rotate_daily(true);
