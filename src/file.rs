@@ -321,6 +321,7 @@ mod tests {
             .collect();
         assert_eq!(rotated.len(), 2, "{names:?}");
         assert_eq!(fs::metadata(dir.join("app.log")).unwrap().len(), 80);
+        drop(file);
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -461,6 +462,7 @@ mod tests {
             fs::read_to_string(dir.join("app.log")).unwrap(),
             "tomorrow\nlate\n"
         );
+        drop(file);
         fs::remove_dir_all(&dir).unwrap();
     }
 
